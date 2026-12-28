@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Laser-Kristall</title>
+<style>
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;overflow:hidden;background:#0b0620;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff}
+  #app{position:relative;width:100%;height:100dvh;max-width:480px;margin:0 auto;background:radial-gradient(120% 90% at 50% 0%,#2a1460 0%,#140a38 55%,#0b0620 100%)}
+  canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;display:block}
+  #hud{position:absolute;top:0;left:0;right:0;padding:calc(env(safe-area-inset-top,0px) + 14px) 16px 0;pointer-events:none;text-align:center}
+  #title{font-size:15px;font-weight:800;letter-spacing:.22em;text-transform:uppercase;color:#c9b8ff}
+  #goal{font-size:30px;font-weight:900;line-height:1.15;margin-top:4px;text-shadow:0 2px 18px rgba(140,90,255,.8)}
+  #hint{font-size:17px;font-weight:700;color:#8ef4ff;margin-top:2px}
+  #barwrap{height:12px;border-radius:99px;background:rgba(255,255,255,.16);margin:12px 8px 0;overflow:hidden}
+  #bar{height:100%;width:0%;border-radius:99px;background:linear-gradient(90deg,#37e6ff,#b06bff,#ff5fd2);transition:width .35s}
+  #count{font-size:15px;font-weight:800;margin-top:6px;color:#e9e2ff}
+  #controls{position:absolute;left:0;right:0;bottom:calc(env(safe-area-inset-bottom,0px) + 18px);display:flex;gap:12px;justify-content:center;align-items:center;padding:0 16px}
+  button{font:inherit;font-weight:900;border:0;border-radius:99px;cursor:pointer;color:#fff}
+  button:active{transform:scale(.96)}
+  #slow{flex:1;max-width:250px;height:64px;font-size:20px;background:linear-gradient(90deg,#155eef,#9333ea);box-shadow:0 8px 30px rgba(80,90,255,.55);position:relative;overflow:hidden}
+  #slow:disabled{opacity:.45;box-shadow:none}
+  #slowfill{position:absolute;left:0;top:0;bottom:0;width:100%;background:rgba(255,255,255,.28);pointer-events:none}
+  #slow span{position:relative}
+  .small{width:64px;height:64px;font-size:26px;background:rgba(255,255,255,.14);border:2px solid rgba(255,255,255,.3)}
+  #win{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:rgba(8,4,28,.72);z-index:5}
+  #win .card{background:#1d1148;border:2px solid #7c5cff;border-radius:28px;padding:32px 28px;text-align:center;margin:20px;box-shadow:0 20px 60px rgba(0,0,0,.6)}
+  #win h1{margin:0 0 8px;font-size:34px}
+  #win p{margin:0 0 22px;font-size:18px;color:#d9d0ff}
+  #again{height:60px;padding:0 36px;font-size:20px;background:linear-gradient(90deg,#37e6ff,#b06bff)}
+</style>
+</head>
+<body>
+<div id="app">
+  <canvas id="game"></canvas>
+  <div id="hud">
+    <div id="title">Laser-Kristall</div>
+    <div id="goal">Schneide 10 Kristalle!</div>
+    <div id="hint">Wische mit dem Finger durch den Kristall</div>
+    <div id="barwrap"><div id="bar"></div></div>
+    <div id="count">0 von 10 geschnitten</div>
+  </div>
+  <div id="controls">
+    <button id="slow" aria-label="Zeitlupe halten"><div id="slowfill"></div><span>⏳ Zeitlupe halten</span></button>
+    <button id="sound" class="small" aria-label="Ton an oder aus">🔊</button>
+    <button id="restart" class="small" aria-label="Neustart">↻</button>
+  </div>
+  <div id="win"><div class="card">
+    <h1>Geschafft! 💎</h1>
+    <p>Du hast 10 Kristalle geschnitten.</p>
+    <button id="again">Nochmal spielen</button>
+  </div></div>
+</div>
+<script>
+"use strict";
+// Diagnose-Log nur lokal (QA 8b), keine Übertragung
+const diag=[];function logDiag(m){diag.push(new Date().toISOString()+" "+m);if(diag.length>20)diag.shift();try{localStorage.setItem("laser-kristall-diag",JSON.stringify(diag))}catch(e){}}
+logDiag("boot v1 web audio="+(window.AudioContext?"ja":"nein"));
+
+const canvas=document.getElementById("game"),ctx=canvas.getContext("2d");
+const bar=document.getElementById("bar"),countEl=document.getElementById("count");
+const slowBtn=document.getElementById("slow"),slowFill=document.getElementById("slowfill");
+const soundBtn=document.getElementById("sound"),winEl=document.getElementById("win");
+let W=0,H=0,DPR=1;
+function resize(){const r=canvas.parentElement.getBoundingClientRect();DPR=Math.min(window.devicePixelRatio||1,2);W=r.width;H=r.height;canvas.width=W*DPR;canvas.height=H*DPR;ctx.setTransform(DPR,0,0,DPR,0,0);if(crystal&&!crystal.cut)placeCrystal(crystal);}
+window.addEventListener("resize",resize);
+
+const GOAL=10;
+let cuts=0,crystal=null,pieces=[],sparks=[],trail=[],swipe=null,spawnAt=0;
+let slowMeter=100,slowHeld=false,slowActive=false,soundOn=true,won=false;
+let hueSeed=0;
+
+function crystalShape(scale){
+  // Länglicher Kristall, konvexes Vieleck, Spitze oben und unten
+  const pts=[[0,-1],[.42,-.55],[.55,.05],[.34,.62],[0,1],[-.34,.62],[-.55,.05],[-.42,-.55]];
+  return pts.map(p=>({x:p[0]*scale,y:p[1]*scale}));
+}
+function placeCrystal(c){c.cx=W/2;c.cy=H*0.52;}
+function spawnCrystal(){
+  hueSeed=(hueSeed+47)%360;
+  const scale=Math.min(W,H)*0.30;
+  crystal={poly:crystalShape(scale),cx:0,cy:0,rot:(Math.random()-.5)*0.5,cut:false,bob:Math.random()*6.28,hue:190+hueSeed%140};
+  placeCrystal(crystal);
+}
+function worldPoly(c){
+  const cos=Math.cos(c.rot),sin=Math.sin(c.rot),bobY=Math.sin(c.bob)*8;
+  return c.poly.map(p=>({x:c.cx+p.x*cos-p.y*sin,y:c.cy+bobY+p.x*sin+p.y*cos}));
+}
+function clipHalf(poly,a,b,keepPositive){
+  // Sutherland-Hodgman gegen Halbebene der Geraden a->b
+  const out=[];const side=p=>((b.x-a.x)*(p.y-a.y)-(b.y-a.y)*(p.x-a.x))*(keepPositive?1:-1);
+  for(let i=0;i<poly.length;i++){
+    const cur=poly[i],nxt=poly[(i+1)%poly.length],sc=side(cur),sn=side(nxt);
+    if(sc>=0)out.push(cur);
+    if((sc>0&&sn<0)||(sc<0&&sn>0)){
+      const t=sc/(sc-sn);out.push({x:cur.x+(nxt.x-cur.x)*t,y:cur.y+(nxt.y-cur.y)*t});
+    }
+  }
+  return out;
+}
+function area(poly){let s=0;for(let i=0;i<poly.length;i++){const p=poly[i],q=poly[(i+1)%poly.length];s+=p.x*q.y-q.x*p.y;}return Math.abs(s/2);}
+function centroid(poly){let x=0,y=0;poly.forEach(p=>{x+=p.x;y+=p.y;});return{x:x/poly.length,y:y/poly.length};}
+
+function tryCut(a,b){
+  if(!crystal||crystal.cut||won)return false;
+  const dx=b.x-a.x,dy=b.y-a.y,len=Math.hypot(dx,dy);
+  if(len<70)return false;
+  const poly=worldPoly(crystal),total=area(poly);
+  const p1=clipHalf(poly,a,b,true),p2=clipHalf(poly,a,b,false);
+  if(p1.length<3||p2.length<3)return false;
+  const a1=area(p1),a2=area(p2);
+  if(a1<total*0.12||a2<total*0.12)return false; // nur gestreift = kein Schnitt
+  crystal.cut=true;
+  const nx=-dy/len,ny=dx/len; // Normale zur Schnittlinie
+  [ [p1,1],[p2,-1] ].forEach(([p,dir])=>{
+    const c=centroid(p);
+    pieces.push({poly:p.map(q=>({x:q.x-c.x,y:q.y-c.y})),x:c.x,y:c.y,
+      vx:nx*dir*190+(Math.random()-.5)*60,vy:ny*dir*190-130,
+      rot:0,vr:dir*(1.2+Math.random()*1.6),hue:crystal.hue,alpha:1});
+  });
+  for(let i=0;i<36;i++){
+    const t=Math.random(),px=a.x+dx*t,py=a.y+dy*t;
+    sparks.push({x:px,y:py,vx:(Math.random()-.5)*420,vy:(Math.random()-.5)*420,life:.5+Math.random()*.5,hue:crystal.hue});
+  }
+  cuts++;slowMeter=Math.min(100,slowMeter+30);
+  bar.style.width=(cuts/GOAL*100)+"%";
+  countEl.textContent=cuts+" von "+GOAL+" geschnitten";
+  playSlice();
+  logDiag("cut "+cuts);
+  if(cuts>=GOAL){won=true;setTimeout(()=>{winEl.style.display="flex";playWin();},900);}
+  else spawnAt=performance.now()+650;
+  crystal=null;
+  return true;
+}
+
+// Ton: synthetisch, erst nach Nutzer-Geste
+let AC=null;
+function audio(){if(!AC){try{AC=new(window.AudioContext||window.webkitAudioContext)();}catch(e){}}if(AC&&AC.state==="suspended")AC.resume();return AC;}
+function tone(freq,dur,type,vol,slideTo){
+  if(!soundOn)return;const ac=audio();if(!ac)return;
+  const o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime;
+  o.type=type;o.frequency.setValueAtTime(freq,t);
+  if(slideTo)o.frequency.exponentialRampToValueAtTime(slideTo,t+dur);
+  g.gain.setValueAtTime(vol,t);g.gain.exponentialRampToValueAtTime(.0001,t+dur);
+  o.connect(g).connect(ac.destination);o.start(t);o.stop(t+dur+.02);
+}
+function playSlice(){tone(1400,.22,"sawtooth",.10,240);tone(2093,.35,"sine",.16);setTimeout(()=>tone(3136,.3,"sine",.10),60);}
+function playWin(){[1047,1319,1568,2093].forEach((f,i)=>setTimeout(()=>tone(f,.4,"sine",.16),i*130));}
+function playSlow(){tone(700,.45,"sine",.12,160);}
+
+// Eingabe: Wischen
+function pos(e){const r=canvas.getBoundingClientRect();return{x:e.clientX-r.left,y:e.clientY-r.top};}
+canvas.addEventListener("pointerdown",e=>{audio();canvas.setPointerCapture(e.pointerId);const p=pos(e);swipe={start:p,last:p};trail=[{...p,t:performance.now()}];});
+canvas.addEventListener("pointermove",e=>{
+  if(!swipe)return;const p=pos(e);trail.push({...p,t:performance.now()});
+  if(tryCut(swipe.start,p)){swipe.start=p;}
+  swipe.last=p;
+});
+function endSwipe(){swipe=null;}
+canvas.addEventListener("pointerup",endSwipe);
+canvas.addEventListener("pointercancel",endSwipe);
+
+// Zeitlupe: halten, Meter leert sich, Schnitt füllt auf
+function slowDown(e){e.preventDefault();audio();if(slowMeter>5&&!slowActive){slowHeld=true;playSlow();}}
+function slowUp(){slowHeld=false;}
+slowBtn.addEventListener("pointerdown",slowDown);
+window.addEventListener("pointerup",slowUp);
+slowBtn.addEventListener("pointercancel",slowUp);
+slowBtn.addEventListener("contextmenu",e=>e.preventDefault());
+
+soundBtn.addEventListener("click",()=>{soundOn=!soundOn;soundBtn.textContent=soundOn?"🔊":"🔇";if(soundOn)audio();});
+function restart(){
+  cuts=0;pieces=[];sparks=[];trail=[];won=false;slowMeter=100;slowHeld=false;
+  bar.style.width="0%";countEl.textContent="0 von "+GOAL+" geschnitten";
+  winEl.style.display="none";spawnCrystal();logDiag("restart");
+}
+document.getElementById("restart").addEventListener("click",restart);
+document.getElementById("again").addEventListener("click",restart);
+document.addEventListener("visibilitychange",()=>{logDiag("visibility "+document.visibilityState);lastT=performance.now();});
+
+function drawCrystalPoly(poly,hue,alpha){
+  ctx.save();ctx.globalAlpha=alpha;
+  const c=centroid(poly);
+  const grad=ctx.createLinearGradient(c.x-90,c.y-140,c.x+90,c.y+140);
+  grad.addColorStop(0,"hsl("+hue+",100%,82%)");
+  grad.addColorStop(.45,"hsl("+hue+",95%,58%)");
+  grad.addColorStop(1,"hsl("+(hue+50)+",90%,38%)");
+  ctx.shadowColor="hsla("+hue+",100%,65%,.9)";ctx.shadowBlur=34;
+  ctx.beginPath();poly.forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));ctx.closePath();
+  ctx.fillStyle=grad;ctx.fill();
+  ctx.shadowBlur=0;ctx.lineWidth=3;ctx.strokeStyle="rgba(255,255,255,.9)";ctx.stroke();
+  // Facetten: Linien zur Mitte
+  ctx.lineWidth=1.6;ctx.strokeStyle="rgba(255,255,255,.45)";
+  poly.forEach(p=>{ctx.beginPath();ctx.moveTo(c.x,c.y);ctx.lineTo(p.x,p.y);ctx.stroke();});
+  ctx.beginPath();ctx.arc(c.x,c.y,7,0,6.29);ctx.fillStyle="rgba(255,255,255,.95)";ctx.fill();
+  ctx.restore();
+}
+
+let lastT=performance.now();
+function frame(now){
+  requestAnimationFrame(frame);
+  let dt=Math.min((now-lastT)/1000,.05);lastT=now;
+  slowActive=slowHeld&&slowMeter>0;
+  if(slowActive)slowMeter=Math.max(0,slowMeter-dt*34);
+  else slowMeter=Math.min(100,slowMeter+dt*4);
+  slowFill.style.width=slowMeter+"%";
+  slowBtn.disabled=slowMeter<=1&&!slowActive;
+  const ts=slowActive?0.22:1, sdt=dt*ts;
+
+  if(!crystal&&!won&&spawnAt&&now>=spawnAt){spawnCrystal();spawnAt=0;}
+  if(crystal)crystal.bob+=sdt*2.2;
+
+  pieces=pieces.filter(p=>p.y<H+220&&p.alpha>0);
+  pieces.forEach(p=>{p.vy+=1500*sdt;p.x+=p.vx*sdt;p.y+=p.vy*sdt;p.rot+=p.vr*sdt;if(p.y>H*.82)p.alpha-=sdt*1.4;});
+  sparks=sparks.filter(s=>s.life>0);
+  sparks.forEach(s=>{s.life-=sdt;s.x+=s.vx*sdt;s.y+=s.vy*sdt;s.vy+=500*sdt;});
+  trail=trail.filter(p=>now-p.t<180);
+
+  ctx.clearRect(0,0,W,H);
+  // Sterne
+  ctx.fillStyle="rgba(255,255,255,.55)";
+  for(let i=0;i<46;i++){const x=(i*97.3)%W,y=(i*61.7)%H;ctx.globalAlpha=.25+((i*37)%10)/16;ctx.fillRect(x,y,2,2);}
+  ctx.globalAlpha=1;
+  if(slowActive){ctx.fillStyle="rgba(60,140,255,.14)";ctx.fillRect(0,0,W,H);
+    ctx.font="900 22px system-ui";ctx.textAlign="center";ctx.fillStyle="#9fdcff";ctx.fillText("ZEITLUPE",W/2,H*.80);}
+  if(crystal)drawCrystalPoly(worldPoly(crystal),crystal.hue,1);
+  pieces.forEach(p=>{
+    const cos=Math.cos(p.rot),sin=Math.sin(p.rot);
+    drawCrystalPoly(p.poly.map(q=>({x:p.x+q.x*cos-q.y*sin,y:p.y+q.x*sin+q.y*cos})),p.hue,Math.max(p.alpha,0));
+  });
+  sparks.forEach(s=>{ctx.globalAlpha=Math.max(s.life,0);ctx.fillStyle="hsl("+s.hue+",100%,75%)";ctx.beginPath();ctx.arc(s.x,s.y,3,0,6.29);ctx.fill();});
+  ctx.globalAlpha=1;
+  // Laser-Spur
+  if(trail.length>1){
+    ctx.save();ctx.lineCap="round";ctx.lineJoin="round";
+    [[16,"rgba(255,45,120,.35)"],[8,"rgba(255,90,180,.75)"],[3,"#ffffff"]].forEach(([w,col])=>{
+      ctx.beginPath();trail.forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));
+      ctx.lineWidth=w;ctx.strokeStyle=col;ctx.shadowColor="#ff2d78";ctx.shadowBlur=18;ctx.stroke();
+    });
+    ctx.restore();
+  }
+}
+resize();spawnCrystal();requestAnimationFrame(frame);
+
+// Demo-Modus nur für Screenshot-Beleg: ?demo=1 schneidet einmal automatisch
+if(new URLSearchParams(location.search).get("demo")==="1"){
+  setTimeout(()=>{if(crystal){const c={x:crystal.cx,y:crystal.cy};
+    trail=[{x:c.x-150,y:c.y+40,t:performance.now()},{x:c.x,y:c.y,t:performance.now()},{x:c.x+150,y:c.y-40,t:performance.now()}];
+    tryCut({x:c.x-150,y:c.y+40},{x:c.x+150,y:c.y-40});}},500);
+}
+</script>
+</body>
+</html>
